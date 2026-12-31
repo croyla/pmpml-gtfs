@@ -3,7 +3,7 @@ name = "pmpml-gtfs"
 version = "0.0.1"
 description = "GTFS generation scripts for PMPML (Pune)"
 authors = [
-    {name = "Your Name",email = "you@example.com"}
+    {name = "crola",email = "crola@protonmail.com"}
 ]
 license = {text = "MIT-0"}
 readme = "README.md"

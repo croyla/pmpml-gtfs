@@ -10,6 +10,8 @@ import geopy.distance
 import concurrent.futures
 import argparse
 
+import http_retry
+
 # Parse command line arguments
 parser = argparse.ArgumentParser(
     description='Generate GTFS dataset from PMPML API',
@@ -371,11 +373,18 @@ def precompute_route_distances_fallback(route_id, polyline_points, stops):
 
 
 
+def get_json(label, url, ok, **kwargs):
+    """GET with retries; `ok` rejects error payloads."""
+    return http_retry.request(
+        label, url, lambda attempt: requests.get(url, headers=HEADERS, timeout=30),
+        validate=ok, **kwargs)
+
+
 # Fetch Routes
 logger.info("Fetching bus routes from PMPML API...")
 try:
-    response = requests.get(f"{BASE_URL}/routes", headers=HEADERS)
-    routes_json = response.json()
+    routes_json = get_json("PMPML routes", f"{BASE_URL}/routes",
+                           lambda d: isinstance(d, dict) and bool(d.get("routes")))
 
     for route in routes_json["routes"]:
         if TEST_ENDS and route['long_name'] not in TEST_ENDS:
@@ -400,8 +409,9 @@ try:
         except Exception as e:
             logger.error(f"Error decoding polyline for route {route_long_name}: {e}")
 
-except requests.exceptions.RequestException as e:
-    logger.error(f"Error fetching routes: {e}")
+except Exception as e:
+    http_retry.record_exception("PMPML routes", e)
+http_retry.abort_if_failed()  # nothing to build without the route list
 
 
 # Calculate GTFS-compatible time (allowing for hours > 24:00)
@@ -435,6 +445,11 @@ def process_route_trips(route_id, route, trip_schedules):
         stop_distances = precompute_route_distances(route_id, polyline_points, route["stops"])
 
     logging.debug(f"Finished computing stop distances {route['route']}, now applying time data to stops.")
+
+    missing = len(route["stops"]) - 1 - len(stop_distances)
+    if missing > 0:  # zip() below would otherwise cut these off silently
+        logger.warning(f"Route {route['route']} ({route_id}): no distance for {missing} stop(s); "
+                       "they are left out of its trips")
 
     shape_id = f"shape_{route_id}"
     used_shapes.add(shape_id)
@@ -471,27 +486,26 @@ def process_route_trips(route_id, route, trip_schedules):
 def fetch_route_details(route_long_name, route_id):
     """Fetch transit route details for a given route."""
     try:
-        response = requests.get(f"{BASE_SCHEDULES_URL}{route_long_name}", headers=HEADERS)
-        response.raise_for_status()
-        schedules_json = response.json()
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Error fetching schedules for route {route_long_name}: {e}")
-        schedules_json = {}
-    try:
-        response = requests.get(f"{BASE_URL}/transit_route_details?route={route_long_name}", headers=HEADERS)
-        response.raise_for_status()
-        route_details_json = response.json()
-
+        # 404 is how the schedule API says a route has no schedule
+        schedules_json = get_json(
+            f"PMPML schedule for {route_long_name}", f"{BASE_SCHEDULES_URL}{route_long_name}",
+            lambda d: isinstance(d, dict) and d.get("message") == "Success" and isinstance(d.get("data"), dict),
+            absent_statuses=(404,)) or {}
+        route_details_json = get_json(
+            f"PMPML details for {route_long_name}",
+            f"{BASE_URL}/transit_route_details?route={route_long_name}",
+            lambda d: isinstance(d, dict) and isinstance(d.get("transit_route"), list),
+            absent_statuses=(404,)) or {}
 
         for route in route_details_json.get("transit_route", []):
-            trip_schedules = schedules_json.get("data", {}).get("schedule", [])
+            trip_schedules = (schedules_json.get("data") or {}).get("schedule", [])
             if not trip_schedules:
                 logger.warning(f"No trip schedules found for route {route_long_name}")
                 continue
             process_route_trips(route_id, route, trip_schedules)
 
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Error fetching stop times for route {route_long_name}: {e}")
+    except Exception as e:  # would otherwise vanish inside the thread pool
+        http_retry.record_exception(f"PMPML route {route_long_name}", e)
 
 
 # Execute API calls in parallel
@@ -501,6 +515,8 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
     futures = [executor.submit(fetch_route_details, route_long_name, route_id) for route_long_name, route_id in route_mappings.items()]
     concurrent.futures.wait(futures)  # Ensure all tasks complete before proceeding
     logging.debug(f"Finished processing all routes.")
+
+http_retry.abort_if_failed()  # never overwrite the feed with partial data
 
 # Save GTFS files
 # Convert lists to DataFrame
